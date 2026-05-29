@@ -45,13 +45,17 @@ where
     }
 
     pub async fn run_once(&self) -> Result<bool> {
+        self.run_once_at(Timestamp::now()).await
+    }
+
+    pub async fn run_once_at(&self, now: Timestamp) -> Result<bool> {
         let Some(job) = self
             .jobs
             .backend
             .dequeue(DequeueOptions {
                 queue: self.queue.clone(),
                 worker_id: self.worker_id.clone(),
-                now: Timestamp::now(),
+                now,
             })
             .await?
         else {

@@ -28,6 +28,7 @@ mod tests {
     };
 
     use async_trait::async_trait;
+    use jiff::{SignedDuration, Timestamp};
     use serde::{Deserialize, Serialize};
 
     use crate::{context::JobContext, job::Job, jobs::Jobs, stored_job::JobStatus};
@@ -75,6 +76,84 @@ mod tests {
         let all = jobs.list().await.unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].status, JobStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn delayed_job_is_not_run_before_run_at() {
+        let state = AppState::default();
+        let runs = state.runs.clone();
+        let jobs = Jobs::memory(state).register::<HelloJob>();
+
+        let run_at = Timestamp::now()
+            .checked_add(SignedDuration::from_secs(60))
+            .unwrap();
+
+        jobs.dispatch_at(
+            HelloJob {
+                name: "doyoudo".to_string(),
+            },
+            run_at,
+        )
+        .await
+        .unwrap();
+
+        let did_work = jobs.worker().run_once().await.unwrap();
+
+        assert!(!did_work);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        let all = jobs.list().await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status, JobStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn delayed_job_runs_when_time_arrives() {
+        let state = AppState::default();
+        let runs = state.runs.clone();
+        let jobs = Jobs::memory(state).register::<HelloJob>();
+
+        let run_at = Timestamp::now()
+            .checked_add(SignedDuration::from_secs(60))
+            .unwrap();
+
+        jobs.dispatch_at(
+            HelloJob {
+                name: "doyoudo".to_string(),
+            },
+            run_at,
+        )
+        .await
+        .unwrap();
+
+        let did_work = jobs.worker().run_once_at(run_at).await.unwrap();
+
+        assert!(did_work);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        let all = jobs.list().await.unwrap();
+        assert_eq!(all[0].status, JobStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn dispatch_in_schedules_job_in_the_future() {
+        let state = AppState::default();
+        let runs = state.runs.clone();
+        let jobs = Jobs::memory(state).register::<HelloJob>();
+
+        jobs.dispatch_in(
+            HelloJob {
+                name: "doyoudo".to_string(),
+            },
+            SignedDuration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        let did_work = jobs.worker().run_once().await.unwrap();
+
+        assert!(!did_work);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]

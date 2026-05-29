@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{PoemJobsError, Result, stored_job::StoredJob, worker::Worker};
 use exn::ResultExt;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 
 use crate::{
     backend::Backend, job::Job, memory::MemoryBackend, registry::JobRegistry, stored_job::NewJob,
@@ -64,6 +64,16 @@ where
         J: Job<State>,
     {
         self.dispatch_at(job, Timestamp::now()).await
+    }
+
+    pub async fn dispatch_in<J>(&self, job: J, delay: SignedDuration) -> Result<String>
+    where
+        J: Job<State>,
+    {
+        let run_at = Timestamp::now()
+            .checked_add(delay)
+            .or_raise(|| PoemJobsError::new("failed to timestamp checked add"))?;
+        self.dispatch_at(job, run_at).await
     }
 
     pub async fn dispatch_at<J>(&self, job: J, run_at: Timestamp) -> Result<String>
