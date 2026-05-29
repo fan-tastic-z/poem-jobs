@@ -10,6 +10,7 @@ rust-version.workspace = true
 
 [dependencies]
 async-trait = "0.1.89"
+backon = "1.6.0"
 exn = "0.3.1"
 jiff = { version = "0.2.26", features = ["serde"] }
 mea = "0.6.3"

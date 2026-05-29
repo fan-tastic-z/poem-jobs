@@ -1,12 +1,12 @@
 use std::time::Duration;
 
-use exn::ResultExt;
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use uuid::Uuid;
 
+use crate::Result;
 use crate::backend::DequeueOptions;
 use crate::jobs::Jobs;
-use crate::{PoemJobsError, Result};
+use crate::retry::RetryPolicy;
 
 pub struct Worker<State>
 where
@@ -16,6 +16,7 @@ where
     queue: String,
     worker_id: String,
     poll_interval: Duration,
+    retry_policy: RetryPolicy,
 }
 
 impl<State> Worker<State>
@@ -29,6 +30,7 @@ where
             queue: "default".to_string(),
             worker_id: Uuid::now_v7().to_string(),
             poll_interval: Duration::from_millis(500),
+            retry_policy: RetryPolicy::default(),
         }
     }
 
@@ -41,6 +43,12 @@ where
     #[must_use]
     pub fn poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
+        self
+    }
+
+    #[must_use]
+    pub fn retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 
@@ -73,9 +81,7 @@ where
                 if job.attempts >= job.max_attempts {
                     self.jobs.backend.mark_dead(&job.id, error).await?;
                 } else {
-                    let retry_at = Timestamp::now()
-                        .checked_add(SignedDuration::from_secs(backoff_seconds(job.attempts)))
-                        .or_raise(|| PoemJobsError::new("failed to timestamp checked add"))?;
+                    let retry_at = self.retry_policy.next_run_at(job.attempts, now)?;
                     self.jobs.backend.retry(&job.id, error, retry_at).await?;
                 }
             }
@@ -90,14 +96,5 @@ where
                 tokio::time::sleep(self.poll_interval).await;
             }
         }
-    }
-}
-
-fn backoff_seconds(attempt: u32) -> i64 {
-    match attempt {
-        0 | 1 => 5,
-        2 => 10,
-        3 => 20,
-        n => 30.min(5 * i64::from(n)),
     }
 }

@@ -4,6 +4,7 @@ pub mod job;
 pub mod jobs;
 pub mod memory;
 pub mod registry;
+pub mod retry;
 pub mod stored_job;
 pub mod worker;
 
@@ -31,7 +32,9 @@ mod tests {
     use jiff::{SignedDuration, Timestamp};
     use serde::{Deserialize, Serialize};
 
-    use crate::{context::JobContext, job::Job, jobs::Jobs, stored_job::JobStatus};
+    use crate::{
+        context::JobContext, job::Job, jobs::Jobs, retry::RetryPolicy, stored_job::JobStatus,
+    };
 
     use super::*;
 
@@ -50,7 +53,7 @@ mod tests {
         const NAME: &'static str = "hello";
 
         async fn run(&self, ctx: JobContext<AppState>) -> Result<()> {
-            assert_eq!(self.name, "poem jobs");
+            assert_eq!(self.name, "doyoudo");
             ctx.state.runs.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -64,7 +67,7 @@ mod tests {
         let jobs = Jobs::memory(state).register::<HelloJob>();
 
         jobs.dispatch(HelloJob {
-            name: "Alma".to_string(),
+            name: "doyoudo".to_string(),
         })
         .await
         .unwrap();
@@ -187,6 +190,68 @@ mod tests {
                 .last_error
                 .as_deref()
                 .is_some_and(|error| error.contains("boom"))
+        );
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct RetryingJob;
+
+    #[async_trait]
+    impl Job<AppState> for RetryingJob {
+        const NAME: &'static str = "retrying";
+
+        fn max_attempts(&self) -> u32 {
+            3
+        }
+
+        async fn run(&self, _ctx: JobContext<AppState>) -> Result<()> {
+            Err(PoemJobsError::new("retry me").into())
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_policy_computes_exponential_backoff() {
+        let policy = RetryPolicy::default();
+        let now = Timestamp::now();
+
+        assert_eq!(
+            policy.delay_for_attempt(1).unwrap(),
+            SignedDuration::from_secs(5)
+        );
+        assert_eq!(
+            policy.delay_for_attempt(2).unwrap(),
+            SignedDuration::from_secs(10)
+        );
+        assert_eq!(
+            policy.delay_for_attempt(3).unwrap(),
+            SignedDuration::from_secs(20)
+        );
+
+        let next = policy.next_run_at(2, now).unwrap();
+        assert_eq!(
+            next,
+            now.checked_add(SignedDuration::from_secs(10)).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_uses_custom_retry_policy() {
+        let jobs = Jobs::memory(AppState::default()).register::<RetryingJob>();
+        let policy = RetryPolicy::new(SignedDuration::from_secs(30), SignedDuration::from_secs(30));
+        let now = Timestamp::now();
+
+        jobs.dispatch_at(RetryingJob, now).await.unwrap();
+        jobs.worker()
+            .retry_policy(policy)
+            .run_once_at(now)
+            .await
+            .unwrap();
+
+        let all = jobs.list().await.unwrap();
+        assert_eq!(all[0].status, JobStatus::Queued);
+        assert_eq!(
+            all[0].run_at,
+            now.checked_add(SignedDuration::from_secs(30)).unwrap()
         );
     }
 }
