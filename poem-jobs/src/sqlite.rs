@@ -1,6 +1,13 @@
-use crate::{PoemJobsError, Result};
+use crate::{
+    PoemJobsError, Result,
+    backend::{Backend, DequeueOptions},
+    stored_job::{JobStatus, NewJob, StoredJob},
+};
+use async_trait::async_trait;
 use exn::ResultExt;
-use sqlx::{Executor, SqlitePool, sqlite::SqlitePoolOptions};
+use jiff::Timestamp;
+use sqlx::{Executor, Row, SqlitePool, sqlite::SqlitePoolOptions};
+use uuid::Uuid;
 
 const MIGRATION_0001: &str = include_str!("../migrations//20260529034341_create_poem_jobs.sql");
 
@@ -37,5 +44,184 @@ impl SqliteBackend {
             .or_raise(|| PoemJobsError::new("failed to execute migrate"))?;
 
         Ok(())
+    }
+}
+
+#[async_trait]
+impl Backend for SqliteBackend {
+    async fn enqueue(&self, job: NewJob) -> Result<String> {
+        let now = Timestamp::now();
+        let id = Uuid::now_v7().to_string();
+        let payload = serde_json::to_string(&job.payload).or_raise(|| {
+            PoemJobsError::new(format!(
+                "faild to serde json to string payload {:?}",
+                &job.payload
+            ))
+        })?;
+        sqlx::query(
+            r#"
+            INSERT INTO poem_jobs (
+                id, name, queue, payload, status,
+                run_at, locked_at, locked_by,
+                attempts, max_attempts, last_error,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, NULL, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(&job.name)
+        .bind(&job.queue)
+        .bind(payload)
+        .bind(JobStatus::Queued.as_str())
+        .bind(timestamp_to_text(job.run_at))
+        .bind(i64::from(job.max_attempts))
+        .bind(timestamp_to_text(now))
+        .bind(timestamp_to_text(now))
+        .execute(&self.pool)
+        .await
+        .or_raise(|| PoemJobsError::new("failed to add data to sqlite"))?;
+
+        Ok(id)
+    }
+
+    async fn dequeue(&self, _opts: DequeueOptions) -> Result<Option<StoredJob>> {
+        todo!("sqlite dequeue will be implemented next")
+    }
+
+    async fn complete(&self, _job_id: &str) -> Result<()> {
+        todo!("sqlite complete will be implemented next")
+    }
+
+    async fn retry(&self, _job_id: &str, _error: String, _run_at: Timestamp) -> Result<()> {
+        todo!("sqlite retry will be implemented next")
+    }
+
+    async fn mark_dead(&self, _job_id: &str, _error: String) -> Result<()> {
+        todo!("sqlite mark_dead will be implemented next")
+    }
+
+    async fn get(&self, _job_id: &str) -> Result<Option<StoredJob>> {
+        todo!("sqlite get will be implemented next")
+    }
+
+    async fn list(&self) -> Result<Vec<StoredJob>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, name, queue, payload, status,
+                run_at, locked_at, locked_by,
+                attempts, max_attempts, last_error,
+                created_at, updated_at
+            FROM poem_jobs
+            ORDER BY created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .or_raise(|| PoemJobsError::new("failed to query data from sqlite"))?;
+
+        rows.into_iter().map(row_to_stored_job).collect()
+    }
+}
+
+fn timestamp_to_text(timestamp: Timestamp) -> String {
+    timestamp.to_string()
+}
+
+fn parse_timestamp(value: String) -> Result<Timestamp> {
+    value
+        .parse::<Timestamp>()
+        .or_raise(|| PoemJobsError::new(format!("failed to parse timestamp {:?}", value)))
+}
+
+fn parse_optional_timestamp(value: Option<String>) -> Result<Option<Timestamp>> {
+    value.map(parse_timestamp).transpose()
+}
+
+fn row_to_stored_job(row: sqlx::sqlite::SqliteRow) -> Result<StoredJob> {
+    let payload: String = row.get("payload");
+    let payload = serde_json::from_str(&payload).or_raise(|| {
+        PoemJobsError::new(format!("failed to serde json from payload {:?}", payload))
+    })?;
+
+    let status: String = row.get("status");
+    let status = status
+        .parse::<JobStatus>()
+        .or_raise(|| PoemJobsError::new(format!("failed to parse status {:?}", status)))?;
+
+    let attempts: i64 = row.get("attempts");
+    let max_attempts: i64 = row.get("max_attempts");
+
+    Ok(StoredJob {
+        id: row.get("id"),
+        name: row.get("name"),
+        queue: row.get("queue"),
+        payload,
+        status,
+        run_at: parse_timestamp(row.get("run_at"))?,
+        locked_at: parse_optional_timestamp(row.get("locked_at"))?,
+        locked_by: row.get("locked_by"),
+        attempts: u32::try_from(attempts)
+            .or_raise(|| PoemJobsError::new(format!("attempts value is invalid {}", attempts)))?,
+        max_attempts: u32::try_from(max_attempts).or_raise(|| {
+            PoemJobsError::new(format!("max_attempts value is invalid {:?}", max_attempts))
+        })?,
+        last_error: row.get("last_error"),
+        created_at: parse_timestamp(row.get("created_at"))?,
+        updated_at: parse_timestamp(row.get("updated_at"))?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn migrate_creates_poem_jobs_table() {
+        let backend = SqliteBackend::connect("sqlite::memory:").await.unwrap();
+        backend.migrate().await.unwrap();
+
+        let table_name: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'poem_jobs'",
+        )
+        .fetch_optional(backend.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(table_name.as_deref(), Some("poem_jobs"));
+    }
+
+    #[tokio::test]
+    async fn enqueue_and_list_jobs() {
+        let backend = SqliteBackend::connect("sqlite::memory:").await.unwrap();
+        backend.migrate().await.unwrap();
+
+        let run_at = Timestamp::now();
+        let id = backend
+            .enqueue(NewJob {
+                name: "hello".to_string(),
+                queue: "default".to_string(),
+                payload: json!({ "name": "doyoudo" }),
+                run_at,
+                max_attempts: 3,
+            })
+            .await
+            .unwrap();
+
+        let jobs = backend.list().await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, id);
+        assert_eq!(jobs[0].name, "hello");
+        assert_eq!(jobs[0].queue, "default");
+        assert_eq!(jobs[0].payload, json!({ "name": "doyoudo" }));
+        assert_eq!(jobs[0].status, JobStatus::Queued);
+        assert_eq!(jobs[0].run_at, run_at);
+        assert_eq!(jobs[0].attempts, 0);
+        assert_eq!(jobs[0].max_attempts, 3);
+        assert!(jobs[0].locked_at.is_none());
+        assert!(jobs[0].locked_by.is_none());
+        assert!(jobs[0].last_error.is_none());
     }
 }
