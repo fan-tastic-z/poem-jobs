@@ -7,6 +7,7 @@ pub mod registry;
 pub mod retry;
 pub mod stored_job;
 pub mod worker;
+pub mod sqlite;
 
 pub type Result<T, E = PoemJobsError> = exn::Result<T, E>;
 
