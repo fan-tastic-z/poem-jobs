@@ -10,6 +10,14 @@ use sqlx::{Executor, Row, SqlitePool, sqlite::SqlitePoolOptions};
 use uuid::Uuid;
 
 const MIGRATION_0001: &str = include_str!("../migrations//20260529034341_create_poem_jobs.sql");
+const SELECT_JOB_COLUMNS: &str = r#"
+    SELECT
+        id, name, queue, payload, status,
+        run_at, locked_at, locked_by,
+        attempts, max_attempts, last_error,
+        created_at, updated_at
+    FROM poem_jobs
+"#;
 
 #[derive(Debug, Clone)]
 pub struct SqliteBackend {
@@ -100,25 +108,23 @@ impl Backend for SqliteBackend {
         todo!("sqlite mark_dead will be implemented next")
     }
 
-    async fn get(&self, _job_id: &str) -> Result<Option<StoredJob>> {
-        todo!("sqlite get will be implemented next")
+    async fn get(&self, job_id: &str) -> Result<Option<StoredJob>> {
+        let query = format!("{SELECT_JOB_COLUMNS} WHERE id = ?");
+        let row = sqlx::query(&query)
+            .bind(job_id)
+            .fetch_optional(&self.pool)
+            .await
+            .or_raise(|| PoemJobsError::new("failed to fetch from sqlite"))?;
+
+        row.map(row_to_stored_job).transpose()
     }
 
     async fn list(&self) -> Result<Vec<StoredJob>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                id, name, queue, payload, status,
-                run_at, locked_at, locked_by,
-                attempts, max_attempts, last_error,
-                created_at, updated_at
-            FROM poem_jobs
-            ORDER BY created_at ASC
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .or_raise(|| PoemJobsError::new("failed to query data from sqlite"))?;
+        let query = format!("{SELECT_JOB_COLUMNS} ORDER BY created_at ASC");
+        let rows = sqlx::query(&query)
+            .fetch_all(&self.pool)
+            .await
+            .or_raise(|| PoemJobsError::new("failed to query data from sqlite"))?;
 
         rows.into_iter().map(row_to_stored_job).collect()
     }
@@ -223,5 +229,36 @@ mod tests {
         assert!(jobs[0].locked_at.is_none());
         assert!(jobs[0].locked_by.is_none());
         assert!(jobs[0].last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_job_by_id() {
+        let backend = SqliteBackend::connect("sqlite::memory:").await.unwrap();
+        backend.migrate().await.unwrap();
+
+        let id = backend
+            .enqueue(NewJob {
+                name: "hello".to_string(),
+                queue: "default".to_string(),
+                payload: json!({ "name": "doyoudo" }),
+                run_at: Timestamp::now(),
+                max_attempts: 3,
+            })
+            .await
+            .unwrap();
+
+        let job = backend.get(&id).await.unwrap().unwrap();
+        assert_eq!(job.id, id);
+        assert_eq!(job.name, "hello");
+        assert_eq!(job.status, JobStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn get_missing_job_returns_none() {
+        let backend = SqliteBackend::connect("sqlite::memory:").await.unwrap();
+        backend.migrate().await.unwrap();
+
+        let job = backend.get("missing").await.unwrap();
+        assert!(job.is_none());
     }
 }
