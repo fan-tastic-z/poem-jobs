@@ -92,8 +92,70 @@ impl Backend for SqliteBackend {
         Ok(id)
     }
 
-    async fn dequeue(&self, _opts: DequeueOptions) -> Result<Option<StoredJob>> {
-        todo!("sqlite dequeue will be implemented next")
+    async fn dequeue(&self, opts: DequeueOptions) -> Result<Option<StoredJob>> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .or_raise(|| PoemJobsError::new("failed to start sqlite tx"))?;
+
+        let job_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT id
+            FROM poem_jobs
+            WHERE status = ?
+              AND queue = ?
+              AND run_at <= ?
+            ORDER BY run_at ASC, created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(JobStatus::Queued.as_str())
+        .bind(&opts.queue)
+        .bind(timestamp_to_text(opts.now))
+        .fetch_optional(&mut *tx)
+        .await
+        .or_raise(|| PoemJobsError::new("failed to query sqliate"))?;
+
+        let Some(job_id) = job_id else {
+            tx.commit()
+                .await
+                .or_raise(|| PoemJobsError::new("failed to commit sqliate"))?;
+            return Ok(None);
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE poem_jobs
+            SET status = ?,
+                locked_at = ?,
+                locked_by = ?,
+                attempts = attempts + 1,
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(JobStatus::Processing.as_str())
+        .bind(timestamp_to_text(opts.now))
+        .bind(&opts.worker_id)
+        .bind(timestamp_to_text(opts.now))
+        .bind(&job_id)
+        .execute(&mut *tx)
+        .await
+        .or_raise(|| PoemJobsError::new(""))?;
+
+        let query = format!("{SELECT_JOB_COLUMNS} WHERE id = ?");
+        let row = sqlx::query(&query)
+            .bind(&job_id)
+            .fetch_one(&mut *tx)
+            .await
+            .or_raise(|| PoemJobsError::new("failed to fetch one data from sqlite"))?;
+
+        tx.commit()
+            .await
+            .or_raise(|| PoemJobsError::new("failed to tx commit sqlite"))?;
+
+        row_to_stored_job(row).map(Some)
     }
 
     async fn complete(&self, _job_id: &str) -> Result<()> {
@@ -259,6 +321,122 @@ mod tests {
         backend.migrate().await.unwrap();
 
         let job = backend.get("missing").await.unwrap();
+        assert!(job.is_none());
+    }
+
+    #[tokio::test]
+    async fn dequeue_returns_none_when_empty() {
+        let backend = SqliteBackend::connect("sqlite::memory:").await.unwrap();
+        backend.migrate().await.unwrap();
+
+        let job = backend
+            .dequeue(DequeueOptions {
+                queue: "default".to_string(),
+                worker_id: "worker-1".to_string(),
+                now: Timestamp::now(),
+            })
+            .await
+            .unwrap();
+
+        assert!(job.is_none());
+    }
+
+    #[tokio::test]
+    async fn dequeue_returns_ready_job_and_marks_processing() {
+        let backend = SqliteBackend::connect("sqlite::memory:").await.unwrap();
+        backend.migrate().await.unwrap();
+
+        let now = Timestamp::now();
+        let id = backend
+            .enqueue(NewJob {
+                name: "hello".to_string(),
+                queue: "default".to_string(),
+                payload: json!({ "name": "doyoudo" }),
+                run_at: now,
+                max_attempts: 3,
+            })
+            .await
+            .unwrap();
+
+        let job = backend
+            .dequeue(DequeueOptions {
+                queue: "default".to_string(),
+                worker_id: "worker-1".to_string(),
+                now,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(job.id, id);
+        assert_eq!(job.status, JobStatus::Processing);
+        assert_eq!(job.attempts, 1);
+        assert_eq!(job.locked_at, Some(now));
+        assert_eq!(job.locked_by.as_deref(), Some("worker-1"));
+
+        let stored = backend.get(&id).await.unwrap().unwrap();
+        assert_eq!(stored.status, JobStatus::Processing);
+        assert_eq!(stored.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn dequeue_skips_future_job() {
+        let backend = SqliteBackend::connect("sqlite::memory:").await.unwrap();
+        backend.migrate().await.unwrap();
+
+        let now = Timestamp::now();
+        let future = now
+            .checked_add(jiff::SignedDuration::from_secs(60))
+            .unwrap();
+        backend
+            .enqueue(NewJob {
+                name: "hello".to_string(),
+                queue: "default".to_string(),
+                payload: json!({ "name": "doyoudo" }),
+                run_at: future,
+                max_attempts: 3,
+            })
+            .await
+            .unwrap();
+
+        let job = backend
+            .dequeue(DequeueOptions {
+                queue: "default".to_string(),
+                worker_id: "worker-1".to_string(),
+                now,
+            })
+            .await
+            .unwrap();
+
+        assert!(job.is_none());
+    }
+
+    #[tokio::test]
+    async fn dequeue_uses_queue_filter() {
+        let backend = SqliteBackend::connect("sqlite::memory:").await.unwrap();
+        backend.migrate().await.unwrap();
+
+        let now = Timestamp::now();
+        backend
+            .enqueue(NewJob {
+                name: "hello".to_string(),
+                queue: "emails".to_string(),
+                payload: json!({ "name": "doyoudo" }),
+                run_at: now,
+                max_attempts: 3,
+            })
+            .await
+            .unwrap();
+
+        let job = backend
+            .dequeue(DequeueOptions {
+                queue: "default".to_string(),
+                worker_id: "worker-1".to_string(),
+                now,
+            })
+            .await
+            .unwrap();
+
         assert!(job.is_none());
     }
 }
