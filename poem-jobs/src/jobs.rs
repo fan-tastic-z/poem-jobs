@@ -35,12 +35,17 @@ where
     State: Send + Sync + 'static,
 {
     #[must_use]
-    pub fn memory(state: State) -> Self {
+    pub fn with_backend(state: State, backend: impl Backend) -> Self {
         Self {
             state: Arc::new(state),
-            backend: Arc::new(MemoryBackend::new()),
+            backend: Arc::new(backend),
             registry: Arc::new(JobRegistry::default()),
         }
+    }
+
+    #[must_use]
+    pub fn memory(state: State) -> Self {
+        Self::with_backend(state, MemoryBackend::new())
     }
 
     #[must_use]

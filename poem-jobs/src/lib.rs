@@ -5,9 +5,9 @@ pub mod jobs;
 pub mod memory;
 pub mod registry;
 pub mod retry;
+pub mod sqlite;
 pub mod stored_job;
 pub mod worker;
-pub mod sqlite;
 
 pub type Result<T, E = PoemJobsError> = exn::Result<T, E>;
 
@@ -34,7 +34,8 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use crate::{
-        context::JobContext, job::Job, jobs::Jobs, retry::RetryPolicy, stored_job::JobStatus,
+        context::JobContext, job::Job, jobs::Jobs, retry::RetryPolicy, sqlite::SqliteBackend,
+        stored_job::JobStatus,
     };
 
     use super::*;
@@ -254,5 +255,29 @@ mod tests {
             all[0].run_at,
             now.checked_add(SignedDuration::from_secs(30)).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn sqlite_backend_runs_job_end_to_end() {
+        let state = AppState::default();
+        let runs = state.runs.clone();
+        let backend = SqliteBackend::connect("sqlite::memory:").await.unwrap();
+        backend.migrate().await.unwrap();
+
+        let jobs = Jobs::with_backend(state, backend).register::<HelloJob>();
+
+        jobs.dispatch(HelloJob {
+            name: "doyoudo".to_string(),
+        })
+        .await
+        .unwrap();
+
+        let did_work = jobs.worker().run_once().await.unwrap();
+        assert!(did_work);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        let all = jobs.list().await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status, JobStatus::Completed);
     }
 }
