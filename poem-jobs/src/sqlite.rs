@@ -160,7 +160,7 @@ impl Backend for SqliteBackend {
 
     async fn complete(&self, job_id: &str) -> Result<()> {
         let now = Timestamp::now();
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE poem_jobs
             SET status = ?,
@@ -177,12 +177,12 @@ impl Backend for SqliteBackend {
         .await
         .or_raise(|| PoemJobsError::new("failed to update jobs to completed"))?;
 
-        Ok(())
+        ensure_job_updated(job_id, result.rows_affected())
     }
 
     async fn retry(&self, job_id: &str, error: String, run_at: Timestamp) -> Result<()> {
         let now = Timestamp::now();
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE poem_jobs
             SET status = ?,
@@ -203,12 +203,12 @@ impl Backend for SqliteBackend {
         .await
         .or_raise(|| PoemJobsError::new("failed to retry job"))?;
 
-        Ok(())
+        ensure_job_updated(job_id, result.rows_affected())
     }
 
     async fn mark_dead(&self, job_id: &str, error: String) -> Result<()> {
         let now = Timestamp::now();
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE poem_jobs
             SET status = ?,
@@ -227,7 +227,53 @@ impl Backend for SqliteBackend {
         .await
         .or_raise(|| PoemJobsError::new("failed to mark dead job"))?;
 
-        Ok(())
+        ensure_job_updated(job_id, result.rows_affected())
+    }
+
+    async fn cancel(&self, job_id: &str) -> Result<()> {
+        let now = Timestamp::now();
+        let result = sqlx::query(
+            r#"
+            UPDATE poem_jobs
+            SET status = ?,
+                locked_at = NULL,
+                locked_by = NULL,
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(JobStatus::Cancelled.as_str())
+        .bind(timestamp_to_text(now))
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .or_raise(|| PoemJobsError::new("failed to cancel job"))?;
+
+        ensure_job_updated(job_id, result.rows_affected())
+    }
+
+    async fn requeue(&self, job_id: &str, run_at: Timestamp) -> Result<()> {
+        let now = Timestamp::now();
+        let result = sqlx::query(
+            r#"
+            UPDATE poem_jobs
+            SET status = ?,
+                run_at = ?,
+                locked_at = NULL,
+                locked_by = NULL,
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(JobStatus::Queued.as_str())
+        .bind(timestamp_to_text(run_at))
+        .bind(timestamp_to_text(now))
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .or_raise(|| PoemJobsError::new("failed to requeue job"))?;
+
+        ensure_job_updated(job_id, result.rows_affected())
     }
 
     async fn get(&self, job_id: &str) -> Result<Option<StoredJob>> {
@@ -250,6 +296,14 @@ impl Backend for SqliteBackend {
 
         rows.into_iter().map(row_to_stored_job).collect()
     }
+}
+
+fn ensure_job_updated(job_id: &str, rows_affected: u64) -> Result<()> {
+    if rows_affected == 0 {
+        return Err(PoemJobsError::new(format!("job id {:?} not found", job_id)).into());
+    }
+
+    Ok(())
 }
 
 fn timestamp_to_text(timestamp: Timestamp) -> String {
@@ -327,6 +381,12 @@ mod tests {
             })
             .await
             .unwrap()
+    }
+
+    fn assert_job_not_found(result: Result<()>, job_id: &str) {
+        let err = result.unwrap_err();
+        let job_err = PoemJobsError::new(format!("job id {:?} not found", job_id));
+        assert_eq!(err.0, job_err.0);
     }
 
     #[tokio::test]
@@ -584,5 +644,80 @@ mod tests {
         assert!(stored.locked_at.is_none());
         assert!(stored.locked_by.is_none());
         assert_eq!(stored.last_error.as_deref(), Some("fatal failure"));
+    }
+
+    #[tokio::test]
+    async fn cancel_marks_job_cancelled_and_clears_lock() {
+        let backend = setup_backend().await;
+        let now = Timestamp::now();
+        let id = enqueue_job_at(&backend, now).await;
+        backend
+            .dequeue(DequeueOptions {
+                queue: "default".to_string(),
+                worker_id: "worker-1".to_string(),
+                now,
+            })
+            .await
+            .unwrap();
+
+        backend.cancel(&id).await.unwrap();
+
+        let stored = backend.get(&id).await.unwrap().unwrap();
+        assert_eq!(stored.status, JobStatus::Cancelled);
+        assert!(stored.locked_at.is_none());
+        assert!(stored.locked_by.is_none());
+    }
+
+    #[tokio::test]
+    async fn requeue_marks_job_queued_at_run_at_and_clears_lock() {
+        let backend = setup_backend().await;
+        let now = Timestamp::now();
+        let id = enqueue_job_at(&backend, now).await;
+        backend
+            .dequeue(DequeueOptions {
+                queue: "default".to_string(),
+                worker_id: "worker-1".to_string(),
+                now,
+            })
+            .await
+            .unwrap();
+        backend
+            .mark_dead(&id, "previous failure".to_string())
+            .await
+            .unwrap();
+        let run_at = now
+            .checked_add(jiff::SignedDuration::from_secs(60))
+            .unwrap();
+
+        backend.requeue(&id, run_at).await.unwrap();
+
+        let stored = backend.get(&id).await.unwrap().unwrap();
+        assert_eq!(stored.status, JobStatus::Queued);
+        assert_eq!(stored.run_at, run_at);
+        assert!(stored.locked_at.is_none());
+        assert!(stored.locked_by.is_none());
+        assert_eq!(stored.last_error.as_deref(), Some("previous failure"));
+    }
+
+    #[tokio::test]
+    async fn update_operations_return_job_not_found_for_missing_job() {
+        let backend = setup_backend().await;
+        let run_at = Timestamp::now();
+
+        assert_job_not_found(backend.complete("missing").await, "missing");
+        assert_job_not_found(
+            backend
+                .retry("missing", "temporary failure".to_string(), run_at)
+                .await,
+            "missing",
+        );
+        assert_job_not_found(
+            backend
+                .mark_dead("missing", "fatal failure".to_string())
+                .await,
+            "missing",
+        );
+        assert_job_not_found(backend.cancel("missing").await, "missing");
+        assert_job_not_found(backend.requeue("missing", run_at).await, "missing");
     }
 }

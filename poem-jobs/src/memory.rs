@@ -102,6 +102,27 @@ impl Backend for MemoryBackend {
         .await
     }
 
+    async fn cancel(&self, job_id: &str) -> Result<()> {
+        update_job(&self.jobs, job_id, |job| {
+            job.status = JobStatus::Cancelled;
+            job.locked_at = None;
+            job.locked_by = None;
+            job.updated_at = Timestamp::now();
+        })
+        .await
+    }
+
+    async fn requeue(&self, job_id: &str, run_at: Timestamp) -> Result<()> {
+        update_job(&self.jobs, job_id, |job| {
+            job.status = JobStatus::Queued;
+            job.run_at = run_at;
+            job.locked_at = None;
+            job.locked_by = None;
+            job.updated_at = Timestamp::now();
+        })
+        .await
+    }
+
     async fn get(&self, job_id: &str) -> Result<Option<StoredJob>> {
         Ok(self
             .jobs
@@ -129,4 +150,105 @@ async fn update_job(
 
     update(job);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    async fn enqueue_ready_job(backend: &MemoryBackend) -> String {
+        backend
+            .enqueue(NewJob {
+                name: "hello".to_string(),
+                queue: "default".to_string(),
+                payload: json!({ "name": "doyoudo" }),
+                run_at: Timestamp::now(),
+                max_attempts: 3,
+            })
+            .await
+            .unwrap()
+    }
+
+    fn assert_job_not_found(result: Result<()>, job_id: &str) {
+        let err = result.unwrap_err();
+        let job_err = PoemJobsError::new(format!("job id {:?} not found", job_id));
+        assert_eq!(err.0, job_err.0);
+    }
+
+    #[tokio::test]
+    async fn cancel_marks_job_cancelled_and_clears_lock() {
+        let backend = MemoryBackend::new();
+        let now = Timestamp::now();
+        let id = enqueue_ready_job(&backend).await;
+        backend
+            .dequeue(DequeueOptions {
+                queue: "default".to_string(),
+                worker_id: "worker-1".to_string(),
+                now,
+            })
+            .await
+            .unwrap();
+
+        backend.cancel(&id).await.unwrap();
+
+        let stored = backend.get(&id).await.unwrap().unwrap();
+        assert_eq!(stored.status, JobStatus::Cancelled);
+        assert!(stored.locked_at.is_none());
+        assert!(stored.locked_by.is_none());
+    }
+
+    #[tokio::test]
+    async fn requeue_marks_job_queued_at_run_at_and_clears_lock() {
+        let backend = MemoryBackend::new();
+        let now = Timestamp::now();
+        let id = enqueue_ready_job(&backend).await;
+        backend
+            .dequeue(DequeueOptions {
+                queue: "default".to_string(),
+                worker_id: "worker-1".to_string(),
+                now,
+            })
+            .await
+            .unwrap();
+        backend
+            .mark_dead(&id, "previous failure".to_string())
+            .await
+            .unwrap();
+        let run_at = now
+            .checked_add(jiff::SignedDuration::from_secs(60))
+            .unwrap();
+
+        backend.requeue(&id, run_at).await.unwrap();
+
+        let stored = backend.get(&id).await.unwrap().unwrap();
+        assert_eq!(stored.status, JobStatus::Queued);
+        assert_eq!(stored.run_at, run_at);
+        assert!(stored.locked_at.is_none());
+        assert!(stored.locked_by.is_none());
+        assert_eq!(stored.last_error.as_deref(), Some("previous failure"));
+    }
+
+    #[tokio::test]
+    async fn update_operations_return_job_not_found_for_missing_job() {
+        let backend = MemoryBackend::new();
+        let run_at = Timestamp::now();
+
+        assert_job_not_found(backend.complete("missing").await, "missing");
+        assert_job_not_found(
+            backend
+                .retry("missing", "temporary failure".to_string(), run_at)
+                .await,
+            "missing",
+        );
+        assert_job_not_found(
+            backend
+                .mark_dead("missing", "fatal failure".to_string())
+                .await,
+            "missing",
+        );
+        assert_job_not_found(backend.cancel("missing").await, "missing");
+        assert_job_not_found(backend.requeue("missing", run_at).await, "missing");
+    }
 }
